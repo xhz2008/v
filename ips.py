@@ -1,44 +1,64 @@
+"""
 import ipaddress
 import os
 import re
+import socket
+import ssl
 import sys
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 # ============================================
-# 基础配置
+# 配置
 # ============================================
 
-prefer_port = True  # ✅ 是否优先显示带端口的 IP（True=带端口排前）
+# 每组最终保留数量（总计约 120）
+GROUP_QUOTA = {
+    "HK": 15, "JP": 15, "SG": 15, "KR": 10, "TW": 10,   # 地区组
+    "CM": 15, "CU": 15, "CT": 15,                        # 运营商组：移动/联通/电信
+    "CF": 10,                                            # 通用组
+}
+GROUP_ORDER = ["HK", "JP", "SG", "KR", "TW", "CM", "CU", "CT", "CF"]
 
-# 抓取到少于这个数量就判定为源站异常，保留旧 ip.txt 不覆盖
-MIN_IP_COUNT = 20
+MIN_IP_COUNT = 30        # 最终少于这个数判定异常，保留旧 ip.txt
+MAX_CANDIDATES = 600     # 参与存活验证的候选上限
+VALIDATE_TIMEOUT = 3.0   # 单个 IP 验证超时（秒）
+VALIDATE_WORKERS = 60    # 验证并发数
+SUBNET_CAP = 2           # 同一 /24 网段每组最多保留个数
 
-urls = [
-    'https://api.uouin.com/cloudflare.html',
-    'https://ip.164746.xyz',
-    'https://ipdb.api.030101.xyz/?type=bestcf&country=true',
-    # cf.090227.xyz 根路径已抓不到 IP，改用分运营商接口（移动/联通/电信）
-    'https://cf.090227.xyz/cmcc',
-    'https://cf.090227.xyz/cu',
-    'https://cf.090227.xyz/ct',
-    # 原 addressesapi.090227.xyz 两个地址已 404，换 cmliu 官方优选列表
-    'https://raw.githubusercontent.com/cmliu/WorkerVless2sub/main/addressesapi.txt',
-    'https://raw.githubusercontent.com/ymyuuu/IPDB/refs/heads/main/bestcf.txt',
+# 固定分组的源：(分组, 来源名, URL, 权重)
+# 权重越高，该源推荐的 IP 共识分越高
+FIXED_SOURCES = [
+    # 三网优选（DustinWin/BestCF 聚合 CMLiu/VPS789/CFYes/微测网/V2RaySSR，12 小时更新）
+    ("CM", "bestcf", "https://github.com/DustinWin/BestCF/releases/download/bestcf/cmcc-ip.txt", 3),
+    ("CU", "bestcf", "https://github.com/DustinWin/BestCF/releases/download/bestcf/cucc-ip.txt", 3),
+    ("CT", "bestcf", "https://github.com/DustinWin/BestCF/releases/download/bestcf/ctcc-ip.txt", 3),
+    # CMLiu 三网优选（与 BestCF 部分重叠，重叠即加分）
+    ("CM", "cmliu", "https://cf.090227.xyz/cmcc", 2),
+    ("CU", "cmliu", "https://cf.090227.xyz/cu", 2),
+    ("CT", "cmliu", "https://cf.090227.xyz/ct", 2),
+    # 通用优选
+    ("CF", "bestcf", "https://github.com/DustinWin/BestCF/releases/download/bestcf/bestcf-ip.txt", 3),
+    ("CF", "yxip", "https://raw.githubusercontent.com/camel52zhang/yxip/main/ip.txt", 2),
+    ("CF", "ipdb", "https://ipdb.api.030101.xyz/?type=bestcf&country=true", 2),
+    ("CF", "ymyuuu", "https://raw.githubusercontent.com/ymyuuu/IPDB/main/bestcf.txt", 1),
+    ("CF", "cmliu", "https://raw.githubusercontent.com/cmliu/WorkerVless2sub/main/addressesapi.txt", 2),
+    ("CF", "uouin", "https://api.uouin.com/cloudflare.html", 1),
+    ("CF", "164746", "https://ip.164746.xyz", 1),
 ]
-zip_data_url = "https://zip.cm.edu.kg/all.txt"
 
-zip_target_regions = ["JP", "SG", "KR", "HK"]
-zip_count_per_region = 30
+# 按行标签分地区的源：(来源名, URL, 权重, 每地区候选上限)
+REGION_SOURCES = [
+    ("zip", "https://zip.cm.edu.kg/all.txt", 2, 60),
+    ("github", "https://raw.githubusercontent.com/JiangXi9527/CNJX/refs/heads/main/test-ip.txt", 2, 40),
+    ("github", "https://raw.githubusercontent.com/chris202010/yxip/refs/heads/main/city.txt", 2, 40),
+]
 
-# ✅ 改进的 IP+端口匹配
-ip_pattern = r'\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?'
-
-# 地区关键词（zip 源和 GitHub 源共用，补全 SG/HK/TW）
 REGION_KEYS = {
     "JP": ["JP", "Japan", "日本"],
     "SG": ["SG", "Singapore", "新加坡"],
@@ -47,24 +67,13 @@ REGION_KEYS = {
     "TW": ["TW", "Tai Wang", "台湾", "台北", "TYP", "TP"],
 }
 
-# ============================================
-# GitHub 多源配置
-# ============================================
+# 优选端口优先级（越靠前越优先）
+PREFERRED_PORTS = [443, 8443, 2053, 2083, 2087, 2096, 80, 8080, 8880, 2052, 2082, 2086, 2095]
 
-github_sources = [
-    "https://raw.githubusercontent.com/JiangXi9527/CNJX/refs/heads/main/test-ip.txt",
-    "https://raw.githubusercontent.com/chris202010/yxip/refs/heads/main/city.txt",
-]
-github_targets = {
-    "SG": 30,
-    "JP": 20,
-    "KR": 20,
-    "HK": 20,
-    "TW": 20,
-}
+IP_PATTERN = re.compile(r'\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?')
 
 # ============================================
-# 全局 requests Session（带重试）
+# HTTP 会话
 # ============================================
 
 session = requests.Session()
@@ -73,219 +82,292 @@ session.headers.update({
                   "AppleWebKit/537.36 (KHTML, like Gecko) "
                   "Chrome/126.0 Safari/537.36",
 })
-
-retries = Retry(
-    total=3,  # 重试次数
-    backoff_factor=2,  # 每次重试延迟递增
-    status_forcelist=[429, 500, 502, 503, 504],
-)
-
+retries = Retry(total=3, backoff_factor=2, status_forcelist=[429, 500, 502, 503, 504])
 adapter = HTTPAdapter(max_retries=retries)
 session.mount("https://", adapter)
 session.mount("http://", adapter)
 
 
-def safe_get(url, timeout=(5, 30)):
-    """带容错与重试的请求函数"""
+def safe_get(url, timeout=(5, 40)):
     try:
         resp = session.get(url, timeout=timeout)
         resp.raise_for_status()
-        return resp
-    except requests.exceptions.Timeout:
-        print(f"⏰ 请求超时: {url}")
+        return resp.text
     except requests.exceptions.RequestException as e:
-        print(f"❌ 请求失败: {url} | 原因: {e}")
+        print(f"❌ 请求失败: {url} | {e}")
     return None
 
 
-def valid_ip_port(value):
-    """校验 IP 合法性：公网 IPv4，端口 1-65535。过滤掉网页里误匹配的数字。"""
+def parse_ip_port(value):
     ip, _, port = value.partition(":")
     try:
         addr = ipaddress.ip_address(ip)
     except ValueError:
-        return False
+        return None
     if addr.version != 4 or not addr.is_global:
-        return False
-    if port and not (port.isdigit() and 1 <= int(port) <= 65535):
-        return False
-    return True
+        return None
+    port_num = int(port) if port else 443
+    if not (1 <= port_num <= 65535):
+        return None
+    return ip, port_num
 
 
-def extract_ips(text):
-    return [m for m in re.findall(ip_pattern, text) if valid_ip_port(m)]
+class Candidate:
+    __slots__ = ("ip", "port", "groups", "sources", "score",
+                 "alive", "latency_ms", "colo")
+
+    def __init__(self, ip, port):
+        self.ip = ip
+        self.port = port
+        self.groups = set()
+        self.sources = set()
+        self.score = 0
+        self.alive = None      # None=未验证 True/False
+        self.latency_ms = None
+        self.colo = ""
+
+    @property
+    def key(self):
+        return f"{self.ip}:{self.port}"
+
+    @property
+    def subnet(self):
+        return ".".join(self.ip.split(".")[:3])
 
 
-# ============================================
-# 从 zip.cm.edu.kg 获取地区数据
-# ============================================
+def add_candidate(pool, value, group, source, weight):
+    parsed = parse_ip_port(value)
+    if not parsed:
+        return
+    ip, port = parsed
+    # 同一 IP 多个端口时，只保留优先级最高的端口
+    def port_rank(p):
+        return PREFERRED_PORTS.index(p) if p in PREFERRED_PORTS else 99
 
-def fetch_zip_region_ips(url, regions, n_each=30):
-    print(f"正在从 {url} 获取指定地区数据...")
-    resp = safe_get(url, timeout=(5, 40))
-    if not resp:
-        print(f"⚠️ 无法访问 {url}，跳过该数据源。")
-        return {r: [] for r in regions}
+    existing = [c for c in pool.values() if c.ip == ip]
+    for c in existing:
+        if port_rank(c.port) <= port_rank(port):
+            c.groups.add(group)
+            if source not in c.sources:
+                c.sources.add(source)
+                c.score += weight
+            return
+        else:
+            del pool[c.key]
+    cand = pool.get(f"{ip}:{port}")
+    if cand is None:
+        cand = Candidate(ip, port)
+        pool[cand.key] = cand
+    cand.groups.add(group)
+    if source not in cand.sources:
+        cand.sources.add(source)
+        cand.score += weight
 
-    lines = resp.text.splitlines()
-    results = {r: [] for r in regions}
 
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
+COLO_REGION = {
+    "HKG": "HK",
+    "NRT": "JP", "KIX": "JP", "NGO": "JP", "FUK": "JP", "CTS": "JP",
+    "SIN": "SG",
+    "ICN": "KR", "GMP": "KR", "PUS": "KR",
+    "TPE": "TW", "KHH": "TW", "RMQ": "TW",
+}
+
+# 运营商推荐非标端口（绕 QoS）：电信 2053 / 联通 8443 / 移动 2096
+CARRIER_ALT_PORT = {"CT": 2053, "CU": 8443, "CM": 2096}
+ALT_PORT_TOP = 5  # 每运营商组前 N 个 IP 额外输出一个非标端口变体
+
+
+def load_history():
+    """旧 ip.txt 里出现过的 IP 视为经过时间检验，给予稳定性加分。"""
+    history = set()
+    if os.path.exists("ip.txt"):
+        with open("ip.txt", encoding="utf-8") as f:
+            for value in IP_PATTERN.findall(f.read()):
+                parsed = parse_ip_port(value)
+                if parsed:
+                    history.add(parsed[0])
+    return history
+
+
+def collect():
+    pool = {}
+
+    for group, source, url, weight in FIXED_SOURCES:
+        text = safe_get(url)
+        if not text:
             continue
-        for region in regions:
-            keys = REGION_KEYS.get(region, [region])
-            if any(k.lower() in stripped.lower() for k in keys):
-                for m in extract_ips(stripped):
-                    if m not in results[region] and len(results[region]) < n_each:
-                        results[region].append(m)
-                break
-        if all(len(results[r]) >= n_each for r in regions):
-            break
+        found = IP_PATTERN.findall(text)
+        for value in found:
+            add_candidate(pool, value, group, source, weight)
+        print(f"✅ [{group}] {source}: 抓到 {len(found)} 个")
 
-    print("✅ 获取完毕：")
-    for r in regions:
-        print(f" {r}: {len(results[r])} 条")
-    return results
-
-
-# ============================================
-# 从多个 GitHub 源提取各地区 IP
-# ============================================
-
-def fetch_github_region_ips(sources, targets):
-    print("正在从 GitHub 源获取多地区 IP（含端口）...")
-    results = {r: [] for r in targets.keys()}
-
-    for src in sources:
-        print(f"🔹 检索源: {src}")
-        resp = safe_get(src)
-        if not resp:
+    for source, url, weight, cap in REGION_SOURCES:
+        text = safe_get(url)
+        if not text:
             continue
-
-        for line in resp.text.splitlines():
+        counts = defaultdict(int)
+        for line in text.splitlines():
             stripped = line.strip()
             if not stripped:
                 continue
             for region, keys in REGION_KEYS.items():
-                if region not in targets:
+                if counts[region] >= cap:
                     continue
                 if any(k.lower() in stripped.lower() for k in keys):
-                    for m in extract_ips(stripped):
-                        if m not in results[region] and len(results[region]) < targets[region]:
-                            results[region].append(m)
+                    for value in IP_PATTERN.findall(stripped):
+                        add_candidate(pool, value, region, source, weight)
+                        counts[region] += 1
                     break
-        time.sleep(0.3)
+        print(f"✅ [地区] {source}: " +
+              ", ".join(f"{r}={counts[r]}" for r in GROUP_ORDER[:5]))
 
-    for r, ips in results.items():
-        print(f"✅ {r}: 共获取 {len(ips)} 个 IP（含端口）")
-    return results
-
-
-def load_cache():
-    """从旧 ip.txt 读缓存：ip -> 地区#ISP，避免重复查 ip-api。"""
-    cache = {}
-    if not os.path.exists("ip.txt"):
-        return cache
-    with open("ip.txt", "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if "#" not in line:
-                continue
-            parts = line.split("#")
-            if len(parts) == 3:
-                ip, location, isp = parts
-                if "-" in location:
-                    location = location.split("-")[0]
-                cache[ip] = f"{location}#{isp}"
-            elif len(parts) == 2:
-                ip, location = parts
-                if "-" in location:
-                    location = location.split("-")[0]
-                cache[ip] = f"{location}#未知ISP"
-    return cache
+    history = load_history()
+    bonus = 0
+    for cand in pool.values():
+        if cand.ip in history:
+            cand.score += 2
+            bonus += 1
+    print(f"📦 候选池共 {len(pool)} 个唯一 IP（其中 {bonus} 个是上轮留存的稳定 IP，已加分）")
+    return pool
 
 
-def get_ip_info(ip):
+# ============================================
+# 存活验证：TLS 握手 + /cdn-cgi/trace
+# ============================================
+
+SSL_CTX = ssl.create_default_context()
+SSL_CTX.check_hostname = False
+SSL_CTX.verify_mode = ssl.CERT_NONE
+
+
+def validate(cand):
+    start = time.time()
     try:
-        ip_no_port = ip.split(":")[0]
-        r = safe_get(f"http://ip-api.com/json/{ip_no_port}?lang=zh-CN", timeout=(3, 8))
-        if not r:
-            return "查询失败#未知ISP"
-        data = r.json()
-        if data.get("status") == "success":
-            location = f"{data.get('country', '')} {data.get('regionName', '')}".strip()
-            isp = data.get("isp", "未知ISP")
-            return f"{location}#{isp}"
-        return "未知地区#未知ISP"
+        with socket.create_connection((cand.ip, cand.port), timeout=VALIDATE_TIMEOUT) as sock:
+            with SSL_CTX.wrap_socket(sock, server_hostname="www.cloudflare.com") as tls:
+                tls.sendall(b"GET /cdn-cgi/trace HTTP/1.1\r\n"
+                            b"Host: www.cloudflare.com\r\n"
+                            b"Connection: close\r\n\r\n")
+                data = b""
+                while len(data) < 4096:
+                    chunk = tls.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+        text = data.decode("utf-8", "replace")
+        if "colo=" in text:
+            cand.alive = True
+            cand.latency_ms = int((time.time() - start) * 1000)
+            m = re.search(r"colo=([A-Z]{3})", text)
+            cand.colo = m.group(1) if m else ""
+            # 机房实测地区与来源标注不一致时，按实测补进对应地区组
+            region = COLO_REGION.get(cand.colo)
+            if region:
+                cand.groups.add(region)
+        else:
+            cand.alive = False
     except Exception:
-        return "查询失败#未知ISP"
+        cand.alive = False
+    return cand
+
+
+def validate_all(pool):
+    # 优先验证共识分高的候选
+    candidates = sorted(pool.values(), key=lambda c: -c.score)[:MAX_CANDIDATES]
+    print(f"🔍 开始存活验证 {len(candidates)} 个候选（并发 {VALIDATE_WORKERS}）...")
+    with ThreadPoolExecutor(max_workers=VALIDATE_WORKERS) as ex:
+        list(ex.map(validate, candidates))
+    alive = [c for c in candidates if c.alive]
+    print(f"✅ 验证通过 {len(alive)}/{len(candidates)}")
+    # 验证成功率太低说明运行环境网络异常，降级为不淘汰
+    if candidates and len(alive) / len(candidates) < 0.3:
+        print("⚠️ 验证成功率过低，判定为运行环境网络问题，降级为未验证模式")
+        for c in candidates:
+            c.alive = None
+    return pool
+
+
+# ============================================
+# 排名与输出
+# ============================================
+
+def rank_key(cand):
+    # 存活优先 > 共识分高 > 延迟低
+    alive_rank = 0 if cand.alive else 1
+    latency = cand.latency_ms if cand.latency_ms is not None else 99999
+    return (alive_rank, -cand.score, latency)
+
+
+def select(pool):
+    selected = []          # (group, cand)
+    used = set()
+    for group in GROUP_ORDER:
+        quota = GROUP_QUOTA[group]
+        members = [c for c in pool.values()
+                   if group in c.groups and c.key not in used]
+        members.sort(key=rank_key)
+        subnet_count = defaultdict(int)
+        picked = []
+        for cand in members:
+            if len(picked) >= quota:
+                break
+            if subnet_count[cand.subnet] >= SUBNET_CAP:
+                continue
+            picked.append(cand)
+            subnet_count[cand.subnet] += 1
+            used.add(cand.key)
+        # 子网限制导致没凑满时，放宽限制补齐
+        if len(picked) < quota:
+            for cand in members:
+                if len(picked) >= quota:
+                    break
+                if cand.key not in used:
+                    picked.append(cand)
+                    used.add(cand.key)
+        selected.extend((group, c) for c in picked)
+        print(f"🎯 {group}: 选出 {len(picked)} 个")
+    return selected
 
 
 def main():
-    cache = load_cache()
-    ip_set = set()
-
-    # 普通网页源抓取
-    for url in urls:
-        resp = safe_get(url)
-        if not resp:
-            continue
-        ip_matches = extract_ips(resp.text)
-        ip_set.update(ip_matches)
-        print(f"✅ 从 {url} 抓取到 {len(ip_matches)} 个 IP（含端口）")
-
-    # 添加 zip.cm.edu.kg 数据
-    zip_region_ips = fetch_zip_region_ips(zip_data_url, zip_target_regions, zip_count_per_region)
-    for region, ips in zip_region_ips.items():
-        for ip in ips:
-            ip_set.add(ip)
-            cache[ip] = f"{region}#zip.cm.edu.kg"
-
-    # 添加 GitHub 多源数据
-    github_region_ips = fetch_github_region_ips(github_sources, github_targets)
-    for region, ips in github_region_ips.items():
-        for ip in ips:
-            ip_set.add(ip)
-            cache[ip] = f"{region}#github"
-
-    # 空保护：抓到的太少说明源站大面积异常，保留旧 ip.txt，本次运行报错退出
-    if len(ip_set) < MIN_IP_COUNT:
-        print(f"❌ 只抓到 {len(ip_set)} 个 IP，少于阈值 {MIN_IP_COUNT}，"
-              f"判定源站异常，保留旧 ip.txt 不覆盖。")
+    pool = collect()
+    if len(pool) < MIN_IP_COUNT:
+        print(f"❌ 候选池只有 {len(pool)} 个，判定源站异常，保留旧 ip.txt 不覆盖。")
         sys.exit(1)
 
-    # 查询 IP 信息（有缓存的跳过查询，也不用 sleep）
-    results = {}
-    for ip in sorted(ip_set):
-        if ip in cache:
-            info = cache[ip]
-        else:
-            info = get_ip_info(ip)
-            time.sleep(0.5)  # ip-api 免费版限速，避免被封
-        results[ip] = info
+    validate_all(pool)
+    selected = select(pool)
 
-    # 按地区分组 + 编号输出
-    grouped = defaultdict(list)
-    for ip, info in results.items():
-        region, _, isp = info.partition("#")
-        grouped[region].append((ip, isp or "未知ISP"))
+    if len(selected) < MIN_IP_COUNT:
+        print(f"❌ 最终只选出 {len(selected)} 个，保留旧 ip.txt 不覆盖。")
+        sys.exit(1)
 
-    # 先写临时文件再原子替换，避免写一半被打断留下残缺 ip.txt
+    counters = defaultdict(int)
+    lines = []
+    current_group = None
+    group_rank = defaultdict(int)
+    for group, cand in selected:
+        if current_group is not None and group != current_group:
+            lines.append("")
+        current_group = group
+        counters[group] += 1
+        group_rank[group] += 1
+        source_tag = "+".join(sorted(cand.sources))
+        if cand.colo:
+            source_tag = f"{source_tag}-{cand.colo}"
+        lines.append(f"{cand.key}#{group}-{counters[group]}#{source_tag}")
+        # 运营商组头部 IP 额外输出非标端口变体，绕开 443 QoS
+        alt_port = CARRIER_ALT_PORT.get(group)
+        if alt_port and cand.port == 443 and group_rank[group] <= ALT_PORT_TOP:
+            counters[group] += 1
+            lines.append(f"{cand.ip}:{alt_port}#{group}-{counters[group]}#{source_tag}-alt")
+
     with open("ip.txt.tmp", "w", encoding="utf-8") as f:
-        for region in sorted(grouped.keys()):
-            if prefer_port:
-                sorted_ips = sorted(grouped[region], key=lambda x: (":" not in x[0], x[0]))
-            else:
-                sorted_ips = sorted(grouped[region], key=lambda x: x[0])
-            for idx, (ip, isp) in enumerate(sorted_ips, 1):
-                f.write(f"{ip}#{region}-{idx}#{isp}\n")
-            f.write("\n")
+        f.write("\n".join(lines) + "\n")
     os.replace("ip.txt.tmp", "ip.txt")
 
-    print(f"\n🎯 共保存 {len(results)} 个唯一 IP 地址"
-          f"（{'带端口优先' if prefer_port else '普通排序'}，含 zip.cm.edu.kg 与 GitHub 多源数据）。")
+    alive_count = sum(1 for _, c in selected if c.alive)
+    print(f"\n🏆 共保存 {len(selected)} 个优选 IP（其中验证存活 {alive_count} 个）到 ip.txt")
 
 
 if __name__ == "__main__":
