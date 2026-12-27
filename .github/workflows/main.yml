@@ -2,7 +2,7 @@ name: Get IP List
 
 on:
   schedule:
-    - cron: '17 */6 * * *' # 每6小时运行一次（错开整点，减少 GitHub 调度排队）
+    - cron: '17 */3 * * *' # 每3小时运行一次（错开整点，减少 GitHub 调度排队）
   workflow_dispatch: # 允许手动触发
   push: # 允许提交触发
 
